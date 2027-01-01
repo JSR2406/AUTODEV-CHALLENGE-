@@ -137,7 +137,7 @@ function App() {
                 code_layers: ['database', 'backend', 'frontend']
             });
             setProgress(100);
-            addLog(`✅ Tests: ${testingResponse.data.total_tests} total, Coverage: ${testingResponse.data.coverage}%`, 'success');
+            addLog(`✅ Tests: ${testingResponse.data.total_tests} total, Execution: ${testingResponse.data.execution_status || 'unverified'}`, 'success');
 
             setResult({
                 architecture,
@@ -262,9 +262,10 @@ function App() {
                         />
                     </div>
 
+                    <p role="status">Private review mode: run the trusted local orchestrator CLI. Browser generation is disabled until an authenticated proxy is available; never place an agent key in browser code.</p>
                     <button
                         onClick={processStory}
-                        disabled={processing}
+                        disabled={true}
                         className="process-button"
                     >
                         {processing ? `⏳ Processing... ${progress}%` : '🚀 Process Story'}
@@ -328,8 +329,8 @@ function App() {
                         <div className="result-card">
                             <h3>🧪 Test Results</h3>
                             <p><strong>Total Tests:</strong> {result.testing.total_tests}</p>
-                            <p><strong>Coverage:</strong> {result.testing.coverage}%</p>
-                            <p><strong>Status:</strong> {result.testing.tests_passed ? '✅ All Passed' : '❌ Some Failed'}</p>
+                            <p><strong>Coverage:</strong> {result.testing.coverage == null ? 'Not measured' : `${result.testing.coverage}%`}</p>
+                            <p><strong>Status:</strong> {result.testing.execution_status === 'not_run' ? 'Not executed' : 'Unverified'}</p>
                         </div>
                     </section>
                 )}

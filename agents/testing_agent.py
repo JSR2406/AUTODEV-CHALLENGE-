@@ -2,9 +2,13 @@
 Testing Agent - Generates and runs tests
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends
 from pydantic import BaseModel
 from typing import List, Dict
+try:
+    from .review_policy import require_agent_key, review_manifest
+except ImportError:
+    from review_policy import require_agent_key, review_manifest
 import logging
 from datetime import datetime
 
@@ -14,6 +18,7 @@ logger = logging.getLogger(__name__)
 app = FastAPI(title="Testing Agent")
 
 class TestingTask(BaseModel):
+    model_config = {"extra": "forbid"}
     task_id: str
     story_id: str
     session_id: str
@@ -23,7 +28,8 @@ class TestingResponse(BaseModel):
     status: str
     task_id: str
     tests_passed: bool
-    coverage: float
+    coverage: float | None
+    execution_status: str
     total_tests: int
     test_files: List[Dict[str, str]]
 
@@ -104,11 +110,13 @@ async def health():
         "timestamp": datetime.utcnow().isoformat()
     }
 
-@app.post("/agents/testing", response_model=TestingResponse)
+@app.post("/agents/testing", response_model=TestingResponse, dependencies=[Depends(require_agent_key)])
 async def generate_tests(task: TestingTask):
     logger.info(f"Test generation for task: {task.task_id}")
     
     try:
+        if len(task.code_layers) > 3 or not set(task.code_layers) <= {'database', 'backend', 'frontend'}:
+            raise ValueError('Unsupported code layer')
         test_files = []
         
         # Generate backend tests
@@ -129,9 +137,9 @@ async def generate_tests(task: TestingTask):
                 "language": "typescript"
             })
         
-        # Mock test results
-        tests_passed = True
-        coverage = 87.5
+        # Generated tests are draft artifacts, never executed here.
+        tests_passed = False
+        coverage = None
         total_tests = len(test_files) * 3
         
         logger.info(f"Generated {len(test_files)} test files")
@@ -141,13 +149,16 @@ async def generate_tests(task: TestingTask):
             task_id=task.task_id,
             tests_passed=tests_passed,
             coverage=coverage,
+            execution_status='not_run',
             total_tests=total_tests,
-            test_files=test_files
+            test_files=review_manifest(test_files, ('tests/', 'src/components/__tests__/'))
         )
         
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Draft input violates generation policy")
     except Exception as e:
         logger.error(f"Test generation failed: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Draft generation failed")
 
 if __name__ == "__main__":
     import uvicorn

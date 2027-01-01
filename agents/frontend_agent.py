@@ -2,12 +2,16 @@
 Frontend Agent - Generates React components
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends
 from pydantic import BaseModel
 from typing import List, Dict
 import os
 import redis
 import json
+try:
+    from .review_policy import require_agent_key, review_manifest, validate_components
+except ImportError:
+    from review_policy import require_agent_key, review_manifest, validate_components
 import logging
 from datetime import datetime
 
@@ -24,6 +28,7 @@ redis_client = redis.Redis(
 )
 
 class FrontendTask(BaseModel):
+    model_config = {"extra": "forbid"}
     task_id: str
     story_id: str
     session_id: str
@@ -37,7 +42,8 @@ class FrontendResponse(BaseModel):
 def generate_react_component(component_name: str) -> str:
     """Generate a React component template"""
     
-    template = f"""import React, {{ useState, useEffect }} from 'react';
+    validate_components([component_name])
+    template = f"""// REVIEW ONLY\nimport React, {{ useState, useEffect }} from 'react';
 import {{ useNavigate }} from 'react-router-dom';
 
 interface {component_name}Props {{
@@ -59,25 +65,8 @@ export const {component_name}: React.FC<{component_name}Props> = ({{ onSuccess }
     setLoading(true);
     setError(null);
 
-    try {{
-      // Add your API call here
-      const response = await fetch('/api/endpoint', {{
-        method: 'POST',
-        headers: {{ 'Content-Type': 'application/json' }},
-        body: JSON.stringify({{ /* data */ }})
-      }});
-
-      if (!response.ok) throw new Error('Request failed');
-      
-      const data = await response.json();
-      console.log('Success:', data);
-      
-      if (onSuccess) onSuccess();
-    }} catch (err) {{
-      setError(err instanceof Error ? err.message : 'Unknown error');
-    }} finally {{
-      setLoading(false);
-    }}
+    setError('Draft only — API integration and review required.');
+    setLoading(false);
   }};
 
   return (
@@ -125,11 +114,12 @@ async def health():
         "timestamp": datetime.utcnow().isoformat()
     }
 
-@app.post("/agents/frontend", response_model=FrontendResponse)
+@app.post("/agents/frontend", response_model=FrontendResponse, dependencies=[Depends(require_agent_key)])
 async def generate_frontend(task: FrontendTask):
     logger.info(f"Frontend generation for task: {task.task_id}")
     
     try:
+        validate_components(task.components)
         generated_files = []
         
         for component_name in task.components:
@@ -146,12 +136,14 @@ async def generate_frontend(task: FrontendTask):
         return FrontendResponse(
             status="success",
             task_id=task.task_id,
-            generated_files=generated_files
+            generated_files=review_manifest(generated_files, ('src/components/',))
         )
         
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Draft input violates generation policy")
     except Exception as e:
         logger.error(f"Frontend generation failed: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Draft generation failed")
 
 if __name__ == "__main__":
     import uvicorn

@@ -2,9 +2,13 @@
 Database Agent - Generates database schemas
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends
 from pydantic import BaseModel
 from typing import List, Dict
+try:
+    from .review_policy import require_agent_key, review_manifest, validate_tables
+except ImportError:
+    from review_policy import require_agent_key, review_manifest, validate_tables
 import logging
 from datetime import datetime
 
@@ -14,6 +18,7 @@ logger = logging.getLogger(__name__)
 app = FastAPI(title="Database Agent")
 
 class DatabaseTask(BaseModel):
+    model_config = {"extra": "forbid"}
     task_id: str
     story_id: str
     session_id: str
@@ -27,7 +32,8 @@ class DatabaseResponse(BaseModel):
 def generate_sql_schema(tables: List[Dict]) -> str:
     """Generate SQL schema"""
     
-    sql = "-- Generated Database Schema\n\n"
+    validate_tables(tables)
+    sql = "-- REVIEW ONLY: Generated Database Schema\n\n"
     
     for table in tables:
         table_name = table.get("name", "table")
@@ -53,7 +59,8 @@ def generate_sql_schema(tables: List[Dict]) -> str:
 def generate_sqlalchemy_models(tables: List[Dict]) -> str:
     """Generate SQLAlchemy models"""
     
-    code = """from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Text, Boolean
+    validate_tables(tables)
+    code = """# REVIEW ONLY\nfrom sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Text, Boolean
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship
 from datetime import datetime
@@ -102,11 +109,12 @@ async def health():
         "timestamp": datetime.utcnow().isoformat()
     }
 
-@app.post("/agents/database", response_model=DatabaseResponse)
+@app.post("/agents/database", response_model=DatabaseResponse, dependencies=[Depends(require_agent_key)])
 async def generate_database(task: DatabaseTask):
     logger.info(f"Database generation for task: {task.task_id}")
     
     try:
+        validate_tables(task.tables)
         sql_schema = generate_sql_schema(task.tables)
         sqlalchemy_models = generate_sqlalchemy_models(task.tables)
         
@@ -128,12 +136,14 @@ async def generate_database(task: DatabaseTask):
         return DatabaseResponse(
             status="success",
             task_id=task.task_id,
-            generated_files=generated_files
+            generated_files=review_manifest(generated_files, ('database/schema.sql', 'app/models.py'))
         )
         
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Draft input violates generation policy")
     except Exception as e:
         logger.error(f"Database generation failed: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Draft generation failed")
 
 if __name__ == "__main__":
     import uvicorn
