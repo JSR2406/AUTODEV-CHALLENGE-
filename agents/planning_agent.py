@@ -2,7 +2,7 @@
 Planning Agent - Generates architecture blueprints from user stories
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import List, Dict, Optional
@@ -11,6 +11,12 @@ import json
 import redis
 import asyncpg
 import logging
+import re
+import secrets
+try:
+    from .review_policy import require_agent_key, validate_architecture, digest
+except ImportError:
+    from review_policy import require_agent_key, validate_architecture, digest
 from datetime import datetime
 
 # Direct OpenAI import instead of LangChain (Python 3.12 compatibility)
@@ -19,7 +25,7 @@ try:
     OPENAI_AVAILABLE = True
 except ImportError:
     OPENAI_AVAILABLE = False
-    logger.warning("OpenAI not available, will use mock generation only")
+    # Logging is configured below.
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)
@@ -29,8 +35,8 @@ app = FastAPI(title="Planning Agent", version="1.0.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=[],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -45,7 +51,7 @@ redis_client = redis.Redis(
 
 # Initialize OpenAI client (only if API key is provided)
 openai_client = None
-if OPENAI_AVAILABLE and os.getenv("OPENAI_API_KEY") and os.getenv("OPENAI_API_KEY") != "your-openai-key-here":
+if OPENAI_AVAILABLE and os.getenv("AUTODEV_ALLOW_PROVIDER") == "true" and os.getenv("OPENAI_API_KEY") and os.getenv("OPENAI_API_KEY") != "your-openai-key-here":
     try:
         openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
         logger.info("OpenAI client initialized successfully")
@@ -63,7 +69,7 @@ db_pool = None
 
 class AcceptanceCriterion(BaseModel):
     id: int
-    text: str
+    text: str = Field(max_length=1000)
     priority: str = "must-have"
 
 class TechHints(BaseModel):
@@ -74,13 +80,14 @@ class TechHints(BaseModel):
     complexity: str = "medium"
 
 class PlanningRequest(BaseModel):
-    story_id: str
-    session_id: str
-    title: str
-    description: str
-    acceptance_criteria: List[AcceptanceCriterion]
+    model_config = {"extra": "forbid"}
+    story_id: str = Field(max_length=128)
+    session_id: str = Field(max_length=128)
+    title: str = Field(min_length=1, max_length=160)
+    description: str = Field(min_length=1, max_length=8000)
+    acceptance_criteria: List[AcceptanceCriterion] = Field(max_length=30)
     tech_hints: TechHints
-    project_id: str
+    project_id: str = Field(max_length=128)
 
 class TableColumn(BaseModel):
     name: str
@@ -273,23 +280,16 @@ Generate a complete architecture blueprint as JSON with this exact structure:
         
         # Parse JSON
         architecture_data = json.loads(content)
+        validate_architecture(architecture_data)
         architecture = Architecture(**architecture_data)
         
         logger.info(f"Successfully generated architecture with {len(architecture.database.tables)} tables")
         return architecture
         
-    except json.JSONDecodeError as e:
-        logger.error(f"Failed to parse OpenAI JSON response: {e}")
-        logger.error(f"Response content: {content[:500]}")
-        
-        # Fallback to mock if LLM fails
-        logger.warning("Falling back to mock architecture generation")
-        return generate_mock_architecture(request)
-        
     except Exception as e:
-        logger.error(f"OpenAI API call failed: {e}")
-        # Fallback to mock
-        return generate_mock_architecture(request)
+        logger.warning("Provider output rejected or unavailable")
+        raise ValueError("Provider plan requires review") from e
+
 
 def generate_mock_architecture(request: PlanningRequest) -> Architecture:
     """
@@ -319,7 +319,9 @@ def generate_mock_architecture(request: PlanningRequest) -> Architecture:
         ))
     
     # Add feature-specific table based on title
-    feature_name = request.title.lower().replace(" ", "_")
+    feature_name = re.sub(r"[^a-z0-9_]+", "_", request.title.lower()).strip("_")[:40]
+    if not feature_name or not feature_name[0].isalpha():
+        feature_name = "feature_" + feature_name
     tables.append(DatabaseTable(
         name=f"{feature_name}_data",
         columns=[
@@ -364,8 +366,8 @@ def generate_mock_architecture(request: PlanningRequest) -> Architecture:
         components.extend(["LoginForm", "RegisterForm", "AuthGuard"])
     
     # Title-based component
-    title_words = request.title.split()
-    main_component = "".join([w.capitalize() for w in title_words]) + "Component"
+    title_words = re.findall(r"[A-Za-z0-9]+", request.title)
+    main_component = ("Feature" + "".join(w.capitalize() for w in title_words))[:45] + "Component"
     
     components.extend([
         main_component,
@@ -425,7 +427,7 @@ async def health():
         "timestamp": datetime.utcnow().isoformat()
     }
 
-@app.post("/agents/planning", response_model=PlanningResponse)
+@app.post("/agents/planning", response_model=PlanningResponse, dependencies=[Depends(require_agent_key)])
 async def create_planning(request: PlanningRequest):
     start_time = datetime.utcnow()
     logger.info(f"Planning request for story: {request.story_id}")
@@ -436,7 +438,7 @@ async def create_planning(request: PlanningRequest):
             request.story_id,
             "planning_agent",
             "started",
-            {"request": request.dict()}
+            {"input_sha256": digest(request.model_dump())}
         )
         
         # Use real LLM if available, otherwise use mock
@@ -447,12 +449,11 @@ async def create_planning(request: PlanningRequest):
             logger.warning("Using mock architecture (no OpenAI key)")
             architecture = generate_mock_architecture(request)
         
-        # Save to Redis
-        redis_client.setex(
-            f"architecture:{request.session_id}",
-            3600,
-            architecture.json()
-        )
+        validate_architecture(architecture.model_dump())
+        # Server-minted, insert-only review artifact; caller IDs cannot overwrite it.
+        session_id = secrets.token_hex(24)
+        if not redis_client.set(f"architecture:{session_id}", architecture.model_dump_json(), ex=3600, nx=True):
+            raise RuntimeError("Could not create immutable review artifact")
         
         execution_time = (datetime.utcnow() - start_time).total_seconds()
         
@@ -461,7 +462,7 @@ async def create_planning(request: PlanningRequest):
             request.story_id,
             "planning_agent",
             "completed",
-            {"architecture": architecture.dict()}
+            {"architecture_sha256": digest(architecture.model_dump())}
         )
         
         logger.info(f"Planning completed in {execution_time:.2f}s")
@@ -469,22 +470,24 @@ async def create_planning(request: PlanningRequest):
         return PlanningResponse(
             status="success",
             story_id=request.story_id,
-            session_id=request.session_id,
+            session_id=session_id,
             architecture=architecture,
             execution_time_seconds=execution_time
         )
         
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Draft plan violates generation policy")
     except Exception as e:
-        logger.error(f"Planning failed: {str(e)}")
+        logger.error("Planning failed")
         await log_execution(
             request.story_id,
             "planning_agent",
             "failed",
-            {"error": str(e)}
+            {"error": "Planning failed"}
         )
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Planning failed")
 
-@app.get("/agents/planning/{session_id}")
+@app.get("/agents/planning/{session_id}", dependencies=[Depends(require_agent_key)])
 async def get_planning(session_id: str):
     try:
         arch_json = redis_client.get(f"architecture:{session_id}")

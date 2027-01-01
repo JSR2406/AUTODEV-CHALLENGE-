@@ -1,148 +1,119 @@
-"""
-Simple Orchestrator - Coordinates agents without n8n
-Use this for testing before setting up n8n
-"""
-
-import requests
+"""Private draft-only orchestrator; generated artifacts are never executed."""
 import json
-import time
+import os
+import secrets
+from types import MappingProxyType
 from typing import Dict
+import requests
+from agents.review_policy import validate_architecture, review_manifest, digest
+
+_ENDPOINTS = MappingProxyType({
+    "planning":"http://127.0.0.1:8000/agents/planning",
+    "database":"http://127.0.0.1:8003/agents/database",
+    "backend":"http://127.0.0.1:8002/agents/backend",
+    "frontend":"http://127.0.0.1:8001/agents/frontend",
+    "testing":"http://127.0.0.1:8004/agents/testing",
+})
+_PREFIXES = MappingProxyType({
+    "database":("database/schema.sql","app/models.py"),
+    "backend":("app/routes/",),
+    "frontend":("src/components/",),
+    "testing":("tests/","src/components/__tests__/"),
+})
+_MAX_RESPONSE=1024*1024
 
 class SimpleOrchestrator:
-    def __init__(self):
-        self.planning_url = "http://localhost:8000"
-        self.frontend_url = "http://localhost:8001"
-        self.backend_url = "http://localhost:8002"
-        self.database_url = "http://localhost:8003"
-        self.testing_url = "http://localhost:8004"
-    
+    def __init__(self, transport=None):
+        # Test injection only; production uses fixed loopback services.
+        self._transport = transport or self._post
+
+    @staticmethod
+    def _post(stage, payload):
+        key=os.getenv("AUTODEV_AGENT_KEY","")
+        if len(key)<32:
+            raise ValueError("Private agent key not configured")
+        with requests.Session() as client:
+            client.trust_env=False
+            with client.post(_ENDPOINTS[stage],json=payload,
+                             headers={"X-AutoDev-Agent-Key":key},
+                             timeout=(3,30),stream=True,allow_redirects=False) as response:
+                if not 200<=response.status_code<300:
+                    raise ValueError("Agent request failed")
+                chunks=[]; count=0
+                for chunk in response.iter_content(8192):
+                    count+=len(chunk)
+                    if count>_MAX_RESPONSE:
+                        raise ValueError("Agent response exceeds limit")
+                    chunks.append(chunk)
+                return json.loads(b"".join(chunks))
+
+    @staticmethod
+    def _check_response(result, allowed, task_id=None):
+        if not isinstance(result,dict) or set(result)-set(allowed):
+            raise ValueError("Unexpected response/tool action")
+        if result.get("status") != "success":
+            raise ValueError("Agent did not produce a draft")
+        if task_id is not None and result.get("task_id") != task_id:
+            raise ValueError("Mismatched agent task")
+
     def process_story(self, story: Dict) -> Dict:
-        """Process a user story end-to-end"""
-        
-        print(f"\n🚀 Processing Story: {story['title']}")
-        print("=" * 60)
-        
-        # Step 1: Planning
-        print("\n📋 Step 1: Planning Agent...")
-        planning_request = {
-            "story_id": story["id"],
-            "session_id": f"session_{story['id']}_{int(time.time())}",
-            "title": story["title"],
-            "description": story["description"],
-            "acceptance_criteria": story.get("acceptance_criteria", []),
-            "tech_hints": story.get("tech_hints", {
-                "requires_auth": False,
-                "requires_database": True,
-                "requires_api": True,
-                "requires_ui": True,
-                "complexity": "medium"
-            }),
-            "project_id": "demo-project"
-        }
-        
+        """Fixed stage order; no dynamic tools, shell, writes, publishing or deploys."""
+        stage="input"
         try:
-            response = requests.post(
-                f"{self.planning_url}/agents/planning",
-                json=planning_request,
-                timeout=30
-            )
-            response.raise_for_status()
-            planning_result = response.json()
-            print(f"✅ Planning completed in {planning_result['execution_time_seconds']:.2f}s")
-            
-            architecture = planning_result["architecture"]
-            session_id = planning_result["session_id"]
-            
-        except Exception as e:
-            print(f"❌ Planning failed: {str(e)}")
-            return {"status": "failed", "stage": "planning", "error": str(e)}
-        
-        # Step 2: Database Generation
-        print("\n🗄️  Step 2: Database Agent...")
-        try:
-            db_response = requests.post(
-                f"{self.database_url}/agents/database",
-                json={
-                    "task_id": f"db_{story['id']}",
-                    "story_id": story["id"],
-                    "session_id": session_id,
-                    "tables": architecture["database"]["tables"]
-                },
-                timeout=30
-            )
-            db_response.raise_for_status()
-            db_result = db_response.json()
-            print(f"✅ Generated {len(db_result['generated_files'])} database files")
-        except Exception as e:
-            print(f"❌ Database generation failed: {str(e)}")
-        
-        # Step 3: Backend Generation
-        print("\n⚙️  Step 3: Backend Agent...")
-        try:
-            backend_response = requests.post(
-                f"{self.backend_url}/agents/backend",
-                json={
-                    "task_id": f"backend_{story['id']}",
-                    "story_id": story["id"],
-                    "session_id": session_id,
-                    "endpoints": architecture["backend"]["endpoints"]
-                },
-                timeout=30
-            )
-            backend_response.raise_for_status()
-            backend_result = backend_response.json()
-            print(f"✅ Generated {len(backend_result['generated_files'])} backend files")
-        except Exception as e:
-            print(f"❌ Backend generation failed: {str(e)}")
-        
-        # Step 4: Frontend Generation
-        print("\n🎨 Step 4: Frontend Agent...")
-        try:
-            frontend_response = requests.post(
-                f"{self.frontend_url}/agents/frontend",
-                json={
-                    "task_id": f"frontend_{story['id']}",
-                    "story_id": story["id"],
-                    "session_id": session_id,
-                    "components": architecture["frontend"]["components"]
-                },
-                timeout=30
-            )
-            frontend_response.raise_for_status()
-            frontend_result = frontend_response.json()
-            print(f"✅ Generated {len(frontend_result['generated_files'])} frontend files")
-        except Exception as e:
-            print(f"❌ Frontend generation failed: {str(e)}")
-        
-        # Step 5: Testing
-        print("\n🧪 Step 5: Testing Agent...")
-        try:
-            testing_response = requests.post(
-                f"{self.testing_url}/agents/testing",
-                json={
-                    "task_id": f"testing_{story['id']}",
-                    "story_id": story["id"],
-                    "session_id": session_id,
-                    "code_layers": ["database", "backend", "frontend"]
-                },
-                timeout=30
-            )
-            testing_response.raise_for_status()
-            testing_result = testing_response.json()
-            print(f"✅ Tests: {testing_result['total_tests']} total, Coverage: {testing_result['coverage']}%")
-        except Exception as e:
-            print(f"❌ Testing failed: {str(e)}")
-        
-        print("\n" + "=" * 60)
-        print("✅ Story processing complete!")
-        print("=" * 60)
-        
-        return {
-            "status": "success",
-            "story_id": story["id"],
-            "session_id": session_id,
-            "architecture": architecture
-        }
+            # Detach caller's object before passing any data to the stages.
+            input_hash=digest(story)
+            story=json.loads(json.dumps(story))
+            stage="planning"
+            initial_session=secrets.token_hex(24)
+            result=self._transport(stage,{
+                "story_id":story["id"],"session_id":initial_session,
+                "title":story["title"],"description":story["description"],
+                "acceptance_criteria":story.get("acceptance_criteria",[]),
+                "tech_hints":story.get("tech_hints",{}),"project_id":"review-draft",
+            })
+            self._check_response(result,("status","story_id","session_id","architecture","execution_time_seconds"))
+            if result.get("story_id") != story["id"]:
+                raise ValueError("Mismatched story")
+            architecture=json.loads(json.dumps(result["architecture"]))
+            validate_architecture(architecture)
+            plan_hash=digest(architecture)
+            session_id=result["session_id"]
+            if not isinstance(session_id,str) or len(session_id)>128 or not session_id:
+                raise ValueError("Invalid session")
+            artifact_list=[]
+            path_set=set()
+            for stage,data in (
+                ("database",{"tables":architecture["database"]["tables"]}),
+                ("backend",{"endpoints":architecture["backend"]["endpoints"]}),
+                ("frontend",{"components":architecture["frontend"]["components"]}),
+                ("testing",{"code_layers":["database","backend","frontend"]}),
+            ):
+                task_id=secrets.token_hex(16)
+                response=self._transport(stage,{"task_id":task_id,"story_id":story["id"],"session_id":session_id,
+                                                **json.loads(json.dumps(data))})
+                if stage=="testing":
+                    self._check_response(response,("status","task_id","tests_passed","coverage","total_tests","test_files","execution_status"),task_id)
+                    if response.get("execution_status")!="not_run" or response.get("tests_passed") is not False or response.get("coverage") is not None:
+                        raise ValueError("Unverified test execution claim")
+                    artifacts=response["test_files"]
+                else:
+                    self._check_response(response,("status","task_id","generated_files"),task_id)
+                    artifacts=response["generated_files"]
+                for artifact in review_manifest(artifacts,_PREFIXES[stage]):
+                    if artifact["file_path"].lower() in path_set:
+                        raise ValueError("Conflicting output artifact")
+                    path_set.add(artifact["file_path"].lower())
+                    artifact_list.append(artifact)
+            # Verify the plan was not mutated across stages. Return a detached
+            # content-addressed draft; never claim test execution or deployment.
+            if digest(architecture)!=plan_hash:
+                raise ValueError("Plan changed during generation")
+            bundle={"story_id":story["id"],"session_id":session_id,"input_sha256":input_hash,
+                    "architecture":architecture,"architecture_sha256":plan_hash,
+                    "artifacts":artifact_list,"execution_status":"not_run","tests_passed":False,"coverage":None}
+            return {"status":"review_required",**bundle,"bundle_sha256":digest(bundle)}
+        except (ValueError, KeyError, TypeError, requests.RequestException, UnicodeError):
+            return {"status":"blocked","stage":stage,"error":"Draft failed validation or agent unavailable"}
 
 # Example usage
 if __name__ == "__main__":
